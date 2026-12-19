@@ -436,6 +436,16 @@ def main() -> int:
     with open(OUT, "w") as f:
         json.dump(out, f, separators=(",", ":"))
     print(f"wrote {OUT}: {len(out['assets'])} assets, {len(out['rates'])} rate series, {len(errors)} errors")
+    for k, a in out["assets"].items():
+        sig = (a.get("signal") or {}).get("label", "")
+        st = a.get("stats") or {}
+        print(f"  {k:8} price={a.get('price')} prev={a.get('previousClose')} points={len(a.get('series') or [])} "
+              f"first={a['series'][0][0] if a.get('series') else None} last={a['series'][-1] if a.get('series') else None} "
+              f"vsMa200={st.get('vsMa200')} rsi={st.get('rsi14')} signal={sig}")
+    for k, r in out["rates"].items():
+        print(f"  {k:18} last={r.get('last')} date={r.get('date')} dir={r.get('direction')} points={len(r.get('series') or [])}")
+    fg = out.get("fearGreed") or {}
+    print(f"  fearGreed {fg.get('value')} {fg.get('label')} {fg.get('updated')}; next FOMC {out.get('nextFomc')}")
     for e in errors:
         print("  error:", e)
     # Fail only if nothing worked, so the live site is not replaced with an empty page.
