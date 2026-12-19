@@ -2,7 +2,8 @@
 """Fetch market data and write site/data.json.
 
 Runs on GitHub Actions every 15 minutes. Uses only free sources that need no API key:
-  - Yahoo Finance chart API (Stooq as fallback): S&P 500, AEX, VIX, gold, SpaceX, Bitcoin, US 10y yield
+  - CNBC quote and chart feeds: S&P 500, AEX, VIX, gold, SpaceX, US 10y yield (about 15 min delayed)
+  - Kraken: Bitcoin daily history
   - alternative.me: Bitcoin Fear & Greed index
   - New York Fed: fed funds target range and effective rate
   - ECB data portal: ECB deposit rate, Dutch mortgage rates, Dutch 10y bond yield
@@ -30,13 +31,13 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chr
 
 # Assets shown on the dashboard. "kind" decides how signals are worded.
 ASSETS = {
-    "sp500": {"symbol": "^GSPC", "name": "S&P 500", "unit": "pts", "range": "10y", "stooq": "^spx"},
-    "aex": {"symbol": "^AEX", "name": "AEX", "unit": "pts", "range": "10y", "stooq": "^aex"},
-    "spacex": {"symbol": "SPCX", "name": "SpaceX", "unit": "USD", "range": "max", "stooq": "spcx.us"},
-    "gold": {"symbol": "GC=F", "name": "Gold", "unit": "USD/oz", "range": "10y", "stooq": "xauusd"},
-    "bitcoin": {"symbol": "BTC-USD", "name": "Bitcoin", "unit": "USD", "range": "10y", "stooq": "btcusd"},
-    "vix": {"symbol": "^VIX", "name": "VIX", "unit": "pts", "range": "5y"},
-    "us10y": {"symbol": "^TNX", "name": "US 10y Treasury", "unit": "%", "range": "5y", "stooq": "10usy.b"},
+    "sp500": {"cnbc": ".SPX", "name": "S&P 500", "unit": "pts"},
+    "aex": {"cnbc": ".AEX", "name": "AEX", "unit": "pts"},
+    "spacex": {"cnbc": "SPCX", "name": "SpaceX", "unit": "USD", "listed_only": True},
+    "gold": {"cnbc": "@GC.1", "name": "Gold", "unit": "USD/oz"},
+    "bitcoin": {"cnbc": "BTC.CM=", "kraken": "XBTUSD", "name": "Bitcoin", "unit": "USD"},
+    "vix": {"cnbc": ".VIX", "name": "VIX", "unit": "pts"},
+    "us10y": {"cnbc": "US10Y", "name": "US 10y Treasury", "unit": "%"},
 }
 
 # Fed meeting dates (second day = decision day). Source: federalreserve.gov FOMC calendar.
@@ -71,74 +72,57 @@ def http_get(url: str, timeout: int = 20) -> bytes:
 
 # ---------- sources ----------
 
-def yahoo_crumb() -> str:
-    """Yahoo needs a session cookie plus a 'crumb' token, like a browser visit."""
-    global _YAHOO_CRUMB
-    if _YAHOO_CRUMB is None:
-        for u in ("https://fc.yahoo.com", "https://finance.yahoo.com/"):
-            try:
-                req = urllib.request.Request(u, headers={"User-Agent": UA})
-                _OPENER.open(req, timeout=15).read()
-            except Exception:  # noqa: BLE001  (fc.yahoo.com answers 404 but sets the cookie)
-                pass
-        try:
-            _YAHOO_CRUMB = http_get("https://query2.finance.yahoo.com/v1/test/getcrumb").decode().strip()
-        except Exception:  # noqa: BLE001
-            _YAHOO_CRUMB = ""
-    return _YAHOO_CRUMB
+def _cnbc_bars(symbol: str, rng: str) -> list:
+    url = f"https://ts-api.cnbc.com/harmony/app/charts/{rng}.json?symbol={urllib.parse.quote(symbol)}"
+    bars = json.loads(http_get(url))["barData"]["priceBars"] or []
+    out = []
+    for b in bars:
+        d = b["tradeTime"][:8]
+        out.append([f"{d[:4]}-{d[4:6]}-{d[6:8]}", round(float(b["close"]), 4), b.get("volume") or 0])
+    return out
 
 
-def yahoo_daily(symbol: str, rng: str) -> dict:
-    crumb = yahoo_crumb()
+def cnbc_quote(symbols: list) -> dict:
     url = (
-        "https://query2.finance.yahoo.com/v8/finance/chart/"
-        + urllib.parse.quote(symbol)
-        + f"?range={rng}&interval=1d&includePrePost=false"
-        + (f"&crumb={urllib.parse.quote(crumb)}" if crumb else "")
+        "https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols="
+        + urllib.parse.quote("|".join(symbols), safe="|")
+        + "&requestMethod=itv&noform=0&partnerId=2&fund=1&exthrs=1&output=json"
     )
-    j = json.loads(http_get(url))
-    res = j["chart"]["result"][0]
-    meta = res["meta"]
-    ts = res.get("timestamp") or []
-    closes = res["indicators"]["quote"][0].get("close") or []
-    series = []
-    for t, c in zip(ts, closes):
-        if c is None or (isinstance(c, float) and math.isnan(c)):
-            continue
-        d = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%d")
-        if series and series[-1][0] == d:
-            series[-1] = [d, round(c, 4)]
-        else:
-            series.append([d, round(c, 4)])
-    price = meta.get("regularMarketPrice")
-    prev = meta.get("chartPreviousClose") if len(series) < 2 else series[-2][1]
-    if price is not None and series:
-        # make the last point the latest (possibly intraday) price
-        series[-1][1] = round(price, 4)
-    return {
-        "symbol": symbol,
-        "currency": meta.get("currency"),
-        "price": price if price is not None else (series[-1][1] if series else None),
-        "previousClose": prev,
-        "marketTime": meta.get("regularMarketTime"),
-        "exchange": meta.get("fullExchangeName") or meta.get("exchangeName"),
-        "series": series,
-    }
+    rows = json.loads(http_get(url))["FormattedQuoteResult"]["FormattedQuote"]
+    f = lambda v: float(str(v).replace(",", "").replace("%", "")) if v not in (None, "", "UNCH") else None  # noqa: E731
+    out = {}
+    for r in rows:
+        try:
+            out[r["symbol"]] = {"price": f(r.get("last")), "previousClose": f(r.get("previous_day_closing")),
+                                 "time": r.get("last_time"), "currency": r.get("currencyCode"),
+                                 "exchange": r.get("exchange")}
+        except Exception:  # noqa: BLE001
+            pass
+    return out
 
 
-def stooq_daily(symbol: str) -> dict:
-    """Fallback price source: Stooq daily CSV."""
-    text = http_get(f"https://stooq.com/q/d/l/?s={urllib.parse.quote(symbol)}&i=d").decode()
-    series = []
-    for row in csv.DictReader(io.StringIO(text)):
-        d, c = row.get("Date"), row.get("Close")
-        if d and c not in (None, ""):
-            series.append([d, round(float(c), 4)])
-    if len(series) < 2:
-        raise RuntimeError(f"stooq {symbol}: no data ({text[:80]!r})")
-    series = series[-2600:]
-    return {"symbol": symbol, "currency": None, "price": series[-1][1], "previousClose": series[-2][1],
-            "marketTime": None, "exchange": "Stooq", "series": series}
+def cnbc_history(symbol: str, listed_only: bool = False) -> list:
+    """Daily closes for the last year, weekly closes before that (5 years)."""
+    daily = _cnbc_bars(symbol, "1Y")
+    if listed_only:  # drop placeholder bars from before the first real trade (e.g. pre-IPO)
+        first = next((i for i, b in enumerate(daily) if b[2]), None)
+        daily = daily[first:] if first is not None else daily
+    try:
+        weekly = _cnbc_bars(symbol, "5Y")
+    except Exception:  # noqa: BLE001
+        weekly = []
+    start = daily[0][0] if daily else "9999"
+    series = [[d, v] for d, v, vol in weekly if d < start and (vol or not listed_only)]
+    series += [[d, v] for d, v, _ in daily]
+    return series
+
+
+def kraken_daily(pair: str) -> list:
+    j = json.loads(http_get(f"https://api.kraken.com/0/public/OHLC?pair={pair}&interval=1440"))
+    if j.get("error"):
+        raise RuntimeError(f"kraken: {j['error']}")
+    rows = next(iter(j["result"].values()))
+    return [[datetime.fromtimestamp(r[0], tz=timezone.utc).strftime("%Y-%m-%d"), round(float(r[4]), 2)] for r in rows]
 
 
 def fear_greed() -> dict:
@@ -222,6 +206,18 @@ def value_at_or_before(series: list, d: str):
     return None
 
 
+def ma200_series(series: list) -> list:
+    """200-day moving average, only where the last 200 points are daily (not weekly) bars."""
+    out, total = [], 0.0
+    for i, (d, v) in enumerate(series):
+        total += v
+        if i >= 200:
+            total -= series[i - 200][1]
+        ok = i >= 199 and (date.fromisoformat(d) - date.fromisoformat(series[i - 199][0])).days <= 320
+        out.append(round(total / 200, 4) if ok else None)
+    return out
+
+
 def asset_stats(series: list) -> dict:
     vals = [v for _, v in series]
     if not vals:
@@ -244,7 +240,7 @@ def asset_stats(series: list) -> dict:
         "low52w": lo,
         "fromHigh": pct(last, hi),
         "fromLow": pct(last, lo),
-        "rsi14": rsi(vals[-300:]),
+        "rsi14": rsi(vals[-250:]),
         "chg1m": pct(last, value_at_or_before(series, (last_date - timedelta(days=30)).isoformat())),
         "chg1y": pct(last, value_at_or_before(series, year_ago)),
         "chgYtd": pct(last, ytd_base),
@@ -357,18 +353,34 @@ def main() -> int:
         out["fearGreed"] = keep_prev(["fearGreed"])
     fng_val = (out.get("fearGreed") or {}).get("value")
 
-    # Assets
+    # Assets: one quote call for the latest prices, then history per asset
+    try:
+        quotes = cnbc_quote([c["cnbc"] for c in ASSETS.values()])
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"quotes: {e}")
+        quotes = {}
     for key, cfg in ASSETS.items():
         try:
-            try:
-                a = yahoo_daily(cfg["symbol"], cfg["range"])
-            except Exception as e1:  # noqa: BLE001
-                if not cfg.get("stooq"):
-                    raise
-                print(f"  {key}: Yahoo failed ({e1}), trying Stooq", flush=True)
-                a = stooq_daily(cfg["stooq"])
-            a.update({"name": cfg["name"], "unit": cfg["unit"]})
-            a["stats"] = asset_stats(a["series"])
+            if cfg.get("kraken"):
+                series = kraken_daily(cfg["kraken"])  # daily bars, ~2 years
+            else:
+                series = cnbc_history(cfg["cnbc"], cfg.get("listed_only", False))
+            if not series:
+                raise RuntimeError("no history")
+            q = quotes.get(cfg["cnbc"], {})
+            price = q.get("price") or series[-1][1]
+            today = date.today().isoformat()
+            if q.get("price") is not None:
+                if series[-1][0] == today or (q.get("time") or "")[:10] == series[-1][0]:
+                    series[-1][1] = price
+                elif (q.get("time") or "")[:10] > series[-1][0]:
+                    series.append([(q.get("time") or today)[:10], price])
+            prev_close = q.get("previousClose") or (series[-2][1] if len(series) > 1 else None)
+            a = {"symbol": cfg["cnbc"], "name": cfg["name"], "unit": cfg["unit"], "price": price,
+                 "previousClose": prev_close, "currency": q.get("currency"), "exchange": q.get("exchange"),
+                 "series": series}
+            a["stats"] = asset_stats(series)
+            a["ma200"] = ma200_series(series)
             if key not in ("vix", "us10y"):
                 a["signal"] = signal(a["stats"], fng_val if key == "bitcoin" else None)
             out["assets"][key] = a

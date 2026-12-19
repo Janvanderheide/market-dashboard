@@ -163,7 +163,7 @@
       const a = DATA.assets[key];
       const id = "chart-" + key;
       if (!a || !a.series) continue;
-      const ma = movingAverage(a.series, 200);
+      const ma = a.ma200 ? a.series.map((p, i) => [p[0], a.ma200[i]]) : movingAverage(a.series, 200);
       const s = sliceByRange(a.series, range);
       const m = ma.slice(ma.length - s.length);
       const first = s.length ? s[0][1] : null;
