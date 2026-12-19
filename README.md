@@ -17,10 +17,10 @@ every 5 minutes and fetches the live Bitcoin price from Coinbase every 30 second
 
 | Data | Source | Freshness |
 | --- | --- | --- |
-| Stocks, indices, gold, VIX, US 10y | Yahoo Finance | ~15 min delayed |
+| Stocks, indices, gold, VIX, US 10y | Yahoo Finance (Stooq as fallback) | ~15 min delayed |
 | Bitcoin Fear & Greed | alternative.me | once a day |
 | Live Bitcoin price | Coinbase | every 30 s |
-| Fed funds rate | FRED (St. Louis Fed) | daily |
+| Fed funds rate | New York Fed | daily |
 | ECB rate, Dutch mortgage rates, bond yields | ECB data portal | daily / monthly |
 
 If a source fails, the last published value is kept and marked as old data.

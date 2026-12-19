@@ -2,9 +2,9 @@
 """Fetch market data and write site/data.json.
 
 Runs on GitHub Actions every 15 minutes. Uses only free sources that need no API key:
-  - Yahoo Finance chart API: S&P 500, AEX, VIX, gold, SpaceX, Bitcoin, US 10y yield
+  - Yahoo Finance chart API (Stooq as fallback): S&P 500, AEX, VIX, gold, SpaceX, Bitcoin, US 10y yield
   - alternative.me: Bitcoin Fear & Greed index
-  - FRED (St. Louis Fed): fed funds target range and effective rate
+  - New York Fed: fed funds target range and effective rate
   - ECB data portal: ECB deposit rate, Dutch mortgage rates, Dutch 10y bond yield
 
 If one source fails, the value from the currently published data.json is kept,
@@ -21,6 +21,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+import http.cookiejar
 from datetime import date, datetime, timedelta, timezone
 
 OUT = os.path.join(os.path.dirname(__file__), "..", "site", "data.json")
@@ -29,13 +30,13 @@ UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chr
 
 # Assets shown on the dashboard. "kind" decides how signals are worded.
 ASSETS = {
-    "sp500": {"symbol": "^GSPC", "name": "S&P 500", "unit": "pts", "range": "10y"},
-    "aex": {"symbol": "^AEX", "name": "AEX", "unit": "pts", "range": "10y"},
-    "spacex": {"symbol": "SPCX", "name": "SpaceX", "unit": "USD", "range": "max"},
-    "gold": {"symbol": "GC=F", "name": "Gold", "unit": "USD/oz", "range": "10y"},
-    "bitcoin": {"symbol": "BTC-USD", "name": "Bitcoin", "unit": "USD", "range": "10y"},
+    "sp500": {"symbol": "^GSPC", "name": "S&P 500", "unit": "pts", "range": "10y", "stooq": "^spx"},
+    "aex": {"symbol": "^AEX", "name": "AEX", "unit": "pts", "range": "10y", "stooq": "^aex"},
+    "spacex": {"symbol": "SPCX", "name": "SpaceX", "unit": "USD", "range": "max", "stooq": "spcx.us"},
+    "gold": {"symbol": "GC=F", "name": "Gold", "unit": "USD/oz", "range": "10y", "stooq": "xauusd"},
+    "bitcoin": {"symbol": "BTC-USD", "name": "Bitcoin", "unit": "USD", "range": "10y", "stooq": "btcusd"},
     "vix": {"symbol": "^VIX", "name": "VIX", "unit": "pts", "range": "5y"},
-    "us10y": {"symbol": "^TNX", "name": "US 10y Treasury", "unit": "%", "range": "5y"},
+    "us10y": {"symbol": "^TNX", "name": "US 10y Treasury", "unit": "%", "range": "5y", "stooq": "10usy.b"},
 }
 
 # Fed meeting dates (second day = decision day). Source: federalreserve.gov FOMC calendar.
@@ -46,13 +47,18 @@ FOMC_DECISIONS = [
 ]
 
 
+_JAR = http.cookiejar.CookieJar()
+_OPENER = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(_JAR))
+_YAHOO_CRUMB = None
+
+
 def http_get(url: str, timeout: int = 20) -> bytes:
     last = None
     for attempt in range(2):
         t0 = time.time()
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
-            with urllib.request.urlopen(req, timeout=timeout) as r:
+            with _OPENER.open(req, timeout=timeout) as r:
                 body = r.read()
             print(f"  ok   {time.time() - t0:5.1f}s {url[:110]}", flush=True)
             return body
@@ -65,11 +71,30 @@ def http_get(url: str, timeout: int = 20) -> bytes:
 
 # ---------- sources ----------
 
+def yahoo_crumb() -> str:
+    """Yahoo needs a session cookie plus a 'crumb' token, like a browser visit."""
+    global _YAHOO_CRUMB
+    if _YAHOO_CRUMB is None:
+        for u in ("https://fc.yahoo.com", "https://finance.yahoo.com/"):
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": UA})
+                _OPENER.open(req, timeout=15).read()
+            except Exception:  # noqa: BLE001  (fc.yahoo.com answers 404 but sets the cookie)
+                pass
+        try:
+            _YAHOO_CRUMB = http_get("https://query2.finance.yahoo.com/v1/test/getcrumb").decode().strip()
+        except Exception:  # noqa: BLE001
+            _YAHOO_CRUMB = ""
+    return _YAHOO_CRUMB
+
+
 def yahoo_daily(symbol: str, rng: str) -> dict:
+    crumb = yahoo_crumb()
     url = (
-        "https://query1.finance.yahoo.com/v8/finance/chart/"
+        "https://query2.finance.yahoo.com/v8/finance/chart/"
         + urllib.parse.quote(symbol)
         + f"?range={rng}&interval=1d&includePrePost=false"
+        + (f"&crumb={urllib.parse.quote(crumb)}" if crumb else "")
     )
     j = json.loads(http_get(url))
     res = j["chart"]["result"][0]
@@ -101,6 +126,21 @@ def yahoo_daily(symbol: str, rng: str) -> dict:
     }
 
 
+def stooq_daily(symbol: str) -> dict:
+    """Fallback price source: Stooq daily CSV."""
+    text = http_get(f"https://stooq.com/q/d/l/?s={urllib.parse.quote(symbol)}&i=d").decode()
+    series = []
+    for row in csv.DictReader(io.StringIO(text)):
+        d, c = row.get("Date"), row.get("Close")
+        if d and c not in (None, ""):
+            series.append([d, round(float(c), 4)])
+    if len(series) < 2:
+        raise RuntimeError(f"stooq {symbol}: no data ({text[:80]!r})")
+    series = series[-2600:]
+    return {"symbol": symbol, "currency": None, "price": series[-1][1], "previousClose": series[-2][1],
+            "marketTime": None, "exchange": "Stooq", "series": series}
+
+
 def fear_greed() -> dict:
     j = json.loads(http_get("https://api.alternative.me/fng/?limit=365&format=json"))
     rows = j["data"]
@@ -119,19 +159,17 @@ def fear_greed() -> dict:
     }
 
 
-def fred(series_id: str, start: str) -> list:
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={series_id}&cosd={start}"
-    text = http_get(url).decode()
-    out = []
-    for row in csv.DictReader(io.StringIO(text)):
-        d = row.get("observation_date") or row.get("DATE")
-        v = row.get(series_id)
-        if not d or v in (None, "", "."):
-            continue
-        out.append([d, float(v)])
-    if not out:
-        raise RuntimeError(f"FRED {series_id}: no data")
-    return out
+def nyfed_effr(start: str) -> dict:
+    """Effective fed funds rate plus the Fed's target range, daily, from the New York Fed."""
+    url = f"https://markets.newyorkfed.org/api/rates/unsecured/effr/search.json?startDate={start}&endDate={date.today().isoformat()}"
+    rows = json.loads(http_get(url))["refRates"]
+    rows.sort(key=lambda r: r["effectiveDate"])
+    eff = [[r["effectiveDate"], float(r["percentRate"])] for r in rows if r.get("percentRate") is not None]
+    up = [[r["effectiveDate"], float(r["targetRateTo"])] for r in rows if r.get("targetRateTo") is not None]
+    lo = [[r["effectiveDate"], float(r["targetRateFrom"])] for r in rows if r.get("targetRateFrom") is not None]
+    if not eff:
+        raise RuntimeError("NY Fed: no data")
+    return {"fedEffective": eff, "fedUpper": up, "fedLower": lo}
 
 
 def ecb(flow_key: str, start: str) -> list:
@@ -322,7 +360,13 @@ def main() -> int:
     # Assets
     for key, cfg in ASSETS.items():
         try:
-            a = yahoo_daily(cfg["symbol"], cfg["range"])
+            try:
+                a = yahoo_daily(cfg["symbol"], cfg["range"])
+            except Exception as e1:  # noqa: BLE001
+                if not cfg.get("stooq"):
+                    raise
+                print(f"  {key}: Yahoo failed ({e1}), trying Stooq", flush=True)
+                a = stooq_daily(cfg["stooq"])
             a.update({"name": cfg["name"], "unit": cfg["unit"]})
             a["stats"] = asset_stats(a["series"])
             if key not in ("vix", "us10y"):
@@ -338,9 +382,6 @@ def main() -> int:
     # Interest rates
     five_years_ago = (date.today() - timedelta(days=5 * 365)).isoformat()
     rate_sources = {
-        "fedUpper": lambda: fred("DFEDTARU", five_years_ago),
-        "fedLower": lambda: fred("DFEDTARL", five_years_ago),
-        "fedEffective": lambda: fred("DFF", five_years_ago),
         "ecbDeposit": lambda: ecb("FM/D.U2.EUR.4F.KR.DFR.LEV", five_years_ago),
         # Dutch mortgage rates on new loans (MFI interest rate statistics), monthly
         "nlMortgageTotal": lambda: ecb("MIR/M.NL.B.A2C.AM.R.A.2250.EUR.N", five_years_ago[:7]),
@@ -348,7 +389,7 @@ def main() -> int:
         "nlMortgage5to10y": lambda: ecb("MIR/M.NL.B.A2C.O.R.A.2250.EUR.N", five_years_ago[:7]),
         "nlMortgageVariable": lambda: ecb("MIR/M.NL.B.A2C.F.R.A.2250.EUR.N", five_years_ago[:7]),
         # Dutch 10y government bond (monthly) and euro-area AAA 10y yield (daily, early signal)
-        "nl10y": lambda: ecb("IRS/M.NL.L.L40.CI.0000.EUR.N", five_years_ago[:7]),
+        "nl10y": lambda: ecb("IRS/M.NL.L.L40.CI.0000.EUR.N.Z", five_years_ago[:7]),
         "euro10yDaily": lambda: ecb("YC/B.U2.EUR.4F.G_N_A.SV_C_YM.SR_10Y", five_years_ago),
     }
     for key, fn in rate_sources.items():
@@ -357,6 +398,16 @@ def main() -> int:
             out["rates"][key] = {"series": s, **trend(s)}
         except Exception as e:  # noqa: BLE001
             errors.append(f"rates.{key}: {e}")
+            p = keep_prev(["rates", key])
+            if p:
+                p["stale"] = True
+                out["rates"][key] = p
+    try:
+        for key, ser in nyfed_effr(five_years_ago).items():
+            out["rates"][key] = {"series": ser, **trend(ser)}
+    except Exception as e:  # noqa: BLE001
+        errors.append(f"rates.fed: {e}")
+        for key in ("fedEffective", "fedUpper", "fedLower"):
             p = keep_prev(["rates", key])
             if p:
                 p["stale"] = True
@@ -375,8 +426,8 @@ def main() -> int:
     print(f"wrote {OUT}: {len(out['assets'])} assets, {len(out['rates'])} rate series, {len(errors)} errors")
     for e in errors:
         print("  error:", e)
-    # Fail only if almost nothing worked, so the live site is not replaced with an empty page.
-    return 1 if len(out["assets"]) < 3 else 0
+    # Fail only if nothing worked, so the live site is not replaced with an empty page.
+    return 1 if not out["assets"] and not out["rates"] else 0
 
 
 if __name__ == "__main__":
