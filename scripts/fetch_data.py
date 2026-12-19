@@ -46,17 +46,21 @@ FOMC_DECISIONS = [
 ]
 
 
-def http_get(url: str, timeout: int = 30) -> bytes:
+def http_get(url: str, timeout: int = 20) -> bytes:
     last = None
-    for attempt in range(3):
+    for attempt in range(2):
+        t0 = time.time()
         try:
             req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "*/*"})
             with urllib.request.urlopen(req, timeout=timeout) as r:
-                return r.read()
+                body = r.read()
+            print(f"  ok   {time.time() - t0:5.1f}s {url[:110]}", flush=True)
+            return body
         except Exception as e:  # noqa: BLE001
             last = e
-            time.sleep(2 * (attempt + 1))
-    raise RuntimeError(f"GET {url} failed: {last}")
+            print(f"  FAIL {time.time() - t0:5.1f}s {url[:110]}: {e}", flush=True)
+            time.sleep(2)
+    raise RuntimeError(f"GET failed: {last}")
 
 
 # ---------- sources ----------
