@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Market Dashboard</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <div>
+      <h1>Market Dashboard</h1>
+      <p class="sub" id="updated">Loading data…</p>
+    </div>
+    <div class="live" id="btc-live" title="Live Bitcoin price, refreshed every 30 seconds">
+      <span class="dot"></span><span>BTC</span><strong id="btc-live-price">…</strong>
+    </div>
+  </header>
+
+  <main>
+    <section>
+      <h2>Cheap or expensive?</h2>
+      <p class="hint">A quick read per asset, based on its trend, distance from its 1-year high and momentum. Tap a card to see why. This is a prompt to look closer, not advice.</p>
+      <div class="grid signals" id="signals"></div>
+    </section>
+
+    <section class="two">
+      <div class="card">
+        <h2>Bitcoin Fear &amp; Greed</h2>
+        <div class="fng">
+          <svg viewBox="0 0 200 120" id="fng-gauge" aria-label="Fear and Greed gauge"></svg>
+          <div class="fng-text">
+            <div class="fng-value" id="fng-value">–</div>
+            <div class="fng-label" id="fng-label"></div>
+            <div class="muted small" id="fng-updated"></div>
+          </div>
+        </div>
+        <div class="chart-wrap short"><canvas id="chart-fng"></canvas></div>
+      </div>
+      <div class="card">
+        <h2>Market overview</h2>
+        <div class="tiles" id="overview"></div>
+        <p class="muted small">VIX is the "fear gauge" for US stocks: under 15 is calm, over 25 is nervous, over 35 is panic.</p>
+      </div>
+    </section>
+
+    <section>
+      <div class="section-head">
+        <h2>Charts</h2>
+        <div class="ranges" id="ranges">
+          <button data-r="30">1M</button><button data-r="182">6M</button><button data-r="365" class="on">1Y</button><button data-r="1825">5Y</button><button data-r="0">Max</button>
+        </div>
+      </div>
+      <div class="grid charts">
+        <div class="card"><h3>SpaceX <span class="muted" id="t-spacex"></span></h3><div class="chart-wrap"><canvas id="chart-spacex"></canvas></div></div>
+        <div class="card"><h3>Gold <span class="muted" id="t-gold"></span></h3><div class="chart-wrap"><canvas id="chart-gold"></canvas></div></div>
+        <div class="card"><h3>S&amp;P 500 <span class="muted" id="t-sp500"></span></h3><div class="chart-wrap"><canvas id="chart-sp500"></canvas></div></div>
+        <div class="card"><h3>AEX <span class="muted" id="t-aex"></span></h3><div class="chart-wrap"><canvas id="chart-aex"></canvas></div></div>
+      </div>
+      <p class="muted small">The dashed line is the 200-day average: the long-term trend. Prices far above it tend to be stretched; far below can mean a discount or a falling market.</p>
+    </section>
+
+    <section>
+      <h2>Interest rates</h2>
+      <div class="two">
+        <div class="card">
+          <h3>United States</h3>
+          <div class="tiles" id="rates-us"></div>
+          <div class="chart-wrap"><canvas id="chart-rates-us"></canvas></div>
+        </div>
+        <div class="card">
+          <h3>Netherlands / Eurozone</h3>
+          <div class="tiles" id="rates-nl"></div>
+          <div class="chart-wrap"><canvas id="chart-rates-nl"></canvas></div>
+        </div>
+      </div>
+      <p class="muted small">Arrows show the direction over the last 3 months. Dutch mortgage averages come out monthly with a delay of a few weeks; the daily 10-year euro bond yield usually moves first, so it is your early warning for mortgage rates.</p>
+    </section>
+  </main>
+
+  <footer>
+    <p>Sources: Yahoo Finance (prices, about 15 min delayed), alternative.me (Fear &amp; Greed, updated daily), Coinbase (live BTC), FRED / St. Louis Fed and ECB data portal (rates). Data refreshes about every 15 minutes.</p>
+    <p id="errors" class="muted small"></p>
+  </footer>
+
+  <script src="vendor/chart.umd.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
